@@ -67,7 +67,7 @@ def create_graph(
     *,
     distance_threshold: float,
     n_neighbors: int,
-    delta_t: float,
+    delta_t: int,
     scale: tuple[float, ...] | None = None,
     images: ArrayLike | None = None,
     normalize_images: bool = True,
@@ -76,7 +76,7 @@ def create_graph(
     out_graph: td.graph.BaseGraph | None = None,
 ) -> td.graph.InMemoryGraph:
     """
-    Creates a graph from segmentation labels and optional intensity images.
+    Creates a candidate tracking graph from segmentation labels and optional intensity images.
 
     This function supports both training (with ground truth) and inference (without ground truth) modes.
 
@@ -84,14 +84,18 @@ def create_graph(
     ----------
     labels : ArrayLike
         Segmentation labels of shape (T, [Z,] Y, X) where T is time.
-    distance_threshold : float, default=200.0
-        Maximum distance for creating candidate edges.
+    distance_threshold : float
+        Maximum distance between candidate links, in pixels (or physical units
+        when ``scale`` is given). :func:`hoct.predict` uses 300.
     n_neighbors : int
-        Number of nearest neighbors to connect per node.
-    delta_t : float
-        Maximum temporal gap for edges.
-    scale : tuple[float, ...]
-        Physical spacing (t, [z,] y, x). If None, inferred from data dimensions.
+        Number of nearest neighbors to connect per node and frame.
+        :func:`hoct.predict` uses 5.
+    delta_t : int
+        Maximum number of frames a candidate link may span (``max_delta_t``
+        in :func:`hoct.predict`, ``--max-dt`` in the CLI). :func:`hoct.predict` uses 3.
+    scale : tuple[float, ...] | None
+        Physical spacing, one value per axis of ``labels``: ``(t, y, x)`` for
+        2D+t or ``(t, z, y, x)`` for 3D+t. If None, unit spacing is used.
     images : ArrayLike | None
         Optional intensity images of shape (T, [Z,] Y, X).
         If None, only geometric features are computed.
@@ -117,9 +121,14 @@ def create_graph(
 
     Notes
     -----
-    - For 2D+t data (T, Y, X), automatically adds a singleton Z dimension
-    - Scale is inferred as (1, 1, 1, 1) if not provided
-    - Ground truth features are only added if gt_graph is provided
+    - For 2D+t data (T, Y, X), a singleton Z dimension is added internally,
+      so nodes always have a ``z`` attribute (``0`` for 2D inputs).
+    - Ground truth features are only added if gt_graph is provided.
+
+    Examples
+    --------
+    >>> from hoct.features import create_graph
+    >>> graph = create_graph(labels, images=images, distance_threshold=300, n_neighbors=5, delta_t=3)
     """
     if out_graph is None:
         graph = td.graph.InMemoryGraph()
@@ -141,6 +150,12 @@ def create_graph(
 
     if scale is None:
         scale = (1.0,) * labels.ndim
+    elif len(scale) != labels.ndim:
+        axes = "(t, y, x)" if labels.ndim == 3 else "(t, z, y, x)"
+        raise ValueError(
+            f"`scale` must have one value per axis of the {labels.ndim}D labels {axes}, "
+            f"got {len(scale)}: {tuple(scale)}"
+        )
 
     # Handle 2D vs 3D data
     if labels.ndim == 3:

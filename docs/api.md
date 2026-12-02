@@ -12,6 +12,12 @@ These entries are generated from the source docstrings. Start with
 
 ::: hoct.predict
 
+## Input and output
+
+::: hoct.load_array
+
+::: hoct.save_ctc
+
 ## Candidate graph
 
 ::: hoct.features.create_graph

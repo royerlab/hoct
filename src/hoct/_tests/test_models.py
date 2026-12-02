@@ -143,3 +143,20 @@ def test_predict_cli_runs_inference_with_real_model(tmp_path):
     # The model populated edge predictions on the saved (full) candidate graph.
     assert "solution" in graph.edge_attr_keys()
     assert "similarity" in graph.edge_attr_keys()
+
+
+@pytest.mark.parametrize(
+    ("requested", "cuda", "mps", "expected"),
+    [
+        ("auto", True, True, "cuda"),
+        ("auto", False, True, "mps"),
+        ("auto", False, False, "cpu"),
+        ("cuda", False, True, "cpu"),
+        ("mps", False, False, "cpu"),
+        ("cpu", True, True, "cpu"),
+    ],
+)
+def test_resolve_device(monkeypatch, requested, cuda, mps, expected):
+    monkeypatch.setattr(_models.torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(_models.torch.backends.mps, "is_available", lambda: mps)
+    assert _models.resolve_device(requested) == expected
