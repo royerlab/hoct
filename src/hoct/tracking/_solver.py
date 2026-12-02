@@ -29,20 +29,25 @@ class ILPSolverConfig(BaseModel):
         Added to negative similarity when computing edge cost. Positive values
         increase link costs.
     timeout : float
-        Maximum solver time in seconds. Direct-construction default is 600.
+        Maximum solver time in seconds. The field default is 600;
+        ``ILPSolverConfig.default()`` uses 7200.
     tracklet_solver : bool
         Enable two-pass solving: form tracklets, then link those tracklets.
     solver_preference : str | list[str] | None
         Backend name, or ordered list of backend names, for the ILP solver
         (for example ``"gurobi"`` or ``["gurobi", "cuopt", "scip"]``). The name
         is matched case-insensitively. ``None`` keeps tracksdata's default
-        order (Gurobi then SCIP). The ``"cuopt"`` backend needs ``ilpy>=0.6.0``.
+        order (Gurobi then SCIP). Gurobi needs a licence; without one, a
+        warning is logged and SCIP is used. Set ``"scip"`` to skip Gurobi.
+        The ``"cuopt"`` backend needs ``ilpy>=0.6.0``.
 
     Examples
     --------
     >>> config = ILPSolverConfig.default()
     >>> # Keep the remaining defaults and discourage divisions.
     >>> config = config.model_copy(update={"division_weight": 1e6})
+    >>> # Use SCIP directly when no Gurobi licence is available.
+    >>> config = config.model_copy(update={"solver_preference": "scip"})
     """
 
     appearance_weight: float | td.attrs.Attr = Field(description="Weight for appearance edges")
@@ -70,6 +75,15 @@ class ILPSolverConfig(BaseModel):
 
     @classmethod
     def default(cls) -> "ILPSolverConfig":
+        """Return the package's recommended tracking configuration.
+
+        Returns
+        -------
+        ILPSolverConfig
+            Configuration with the default weights, a two-hour timeout, and
+            the two-pass tracklet solver enabled. Use ``model_copy(update=...)``
+            to change individual fields.
+        """
         return cls(
             appearance_weight=0.5,
             delta_t_weight=0.5,

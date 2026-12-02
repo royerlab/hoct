@@ -184,3 +184,36 @@ class TestSolverConfig:
         """Test that zero/negative timeout is rejected."""
         with pytest.raises(Exception):  # noqa: B017
             ILPSolverConfig(timeout=0.0)
+
+
+def test_create_graph_rejects_scale_with_wrong_length(synthetic_2d_labels):
+    """A 2D+t input needs three scale values; the error should say so."""
+    with pytest.raises(ValueError, match=r"one value per axis of the 3D labels \(t, y, x\), got 4"):
+        create_graph(
+            labels=synthetic_2d_labels,
+            distance_threshold=300.0,
+            n_neighbors=5,
+            delta_t=3,
+            scale=(1.0, 2.0, 0.5, 0.5),
+        )
+
+
+def test_predict_requires_labels_or_graph():
+    with pytest.raises(ValueError, match="labels"):
+        api.predict(object())
+
+
+def test_predict_loads_model_from_name(monkeypatch):
+    """A model name (or None) is resolved with ``load_model``."""
+    calls = []
+
+    def fake_load_model(model, *, device):
+        calls.append((model, device))
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(api, "load_model", fake_load_model)
+    with pytest.raises(RuntimeError, match="stop"):
+        api.predict("ctc_v0", labels=np.zeros((2, 8, 8), dtype=np.int32), device="cpu")
+    with pytest.raises(RuntimeError, match="stop"):
+        api.predict(labels=np.zeros((2, 8, 8), dtype=np.int32))
+    assert calls == [("ctc_v0", "cpu"), (None, "auto")]

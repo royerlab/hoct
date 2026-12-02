@@ -1,4 +1,4 @@
-"""Image loading helpers for the high-level CLI.
+"""Image loading and result-saving helpers.
 
 :func:`load_array` accepts a single file, a Zarr store, or a folder of
 single-frame files, and returns a ``(T, Y, X)`` or ``(T, Z, Y, X)`` array
@@ -21,10 +21,16 @@ TIFF and Zarr are read with always-available dependencies. Any other
 single-file format falls back to ``bioio`` (optional extra ``hoct[bioio]``).
 """
 
+from __future__ import annotations
+
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike
+
+if TYPE_CHECKING:
+    import tracksdata as td
 
 _TIFF_SUFFIXES = {".tif", ".tiff"}
 _ZARR_MARKERS = ("zarr.json", ".zarray", ".zgroup")
@@ -199,7 +205,7 @@ def _load_tiff_folder(path: Path, files: list[Path]) -> ArrayLike:
     return dask_imread(str(path / f"*{suffix}"), imread=_load_tiff)
 
 
-def load_array(path: Path) -> ArrayLike:
+def load_array(path: str | Path) -> ArrayLike:
     """Load image data from a file, a Zarr store, or a folder of frames.
 
     Conventions
@@ -215,7 +221,7 @@ def load_array(path: Path) -> ArrayLike:
 
     Parameters
     ----------
-    path
+    path : str | Path
         Path to an image file, a ``.zarr`` store, or a folder of single-frame
         image files.
 
@@ -245,3 +251,55 @@ def load_array(path: Path) -> ArrayLike:
         return np.stack(frames, axis=0)
 
     return _read_file(path)
+
+
+def save_ctc(
+    graph: td.graph.BaseGraph,
+    output_dir: str | Path,
+    *,
+    shape: tuple[int, ...] | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Write a tracking solution as a Cell Tracking Challenge result folder.
+
+    Writes one ``maskNNN.tif`` label image per time point plus
+    ``res_track.txt``, the layout expected by the CTC evaluation tools.
+    Tracklet ids are (re)assigned from the solution edges before writing,
+    and 2D+t inputs are written as 2D ``(Y, X)`` masks.
+
+    Parameters
+    ----------
+    graph : td.graph.BaseGraph
+        Solution graph, e.g. the output of :func:`hoct.predict`.
+    output_dir : str | Path
+        Destination folder, e.g. ``"01_RES"``.
+    shape : tuple[int, ...] | None
+        Volume shape ``(T, [Z,] Y, X)``. Defaults to the shape stored in the
+        graph metadata by :func:`hoct.features.create_graph`.
+    overwrite : bool
+        Replace existing files in ``output_dir``.
+
+    Examples
+    --------
+    >>> import hoct
+    >>> solution = hoct.predict(images=images, labels=labels)
+    >>> hoct.save_ctc(solution, "01_RES")
+    """
+    import tifffile
+
+    output_dir = Path(output_dir)
+    shape = tuple(shape if shape is not None else graph.metadata["shape"])
+    # Graphs built by ``create_graph`` are always 4D; 2D+t inputs get a singleton Z.
+    was_2d = len(shape) == 3 or bool(graph.metadata.get("was_2d", False))
+    if len(shape) == 3:
+        shape = (shape[0], 1, *shape[1:])
+
+    graph.assign_tracklet_ids()
+    max_id = max(graph.node_attrs(attr_keys=["tracklet_id"])["tracklet_id"].max() or 0, 0)
+    dtype = np.uint16 if max_id <= np.iinfo(np.uint16).max else np.uint32
+    graph.to_ctc(output_dir=output_dir, shape=shape, overwrite=overwrite, dtype=dtype)
+
+    if was_2d:
+        for mask_path in sorted(output_dir.glob("mask*.tif")):
+            mask = tifffile.imread(mask_path)
+            tifffile.imwrite(mask_path, mask.reshape(mask.shape[-2:]), compression="zlib")

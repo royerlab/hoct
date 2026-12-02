@@ -43,6 +43,8 @@ dependencies = [
     "typer>=0.21.1",
     "rich>=14.3.1",
     "gurobipy>12.0.1,<13.0.0",
+    # ilpy 0.6.1 (via tracksdata) segfaults during interpreter shutdown on Python 3.12.
+    "ilpy!=0.6.1",
     "matplotlib>=3.10.8",
 ]
 

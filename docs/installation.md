@@ -36,10 +36,27 @@ The demo script lives in the repository; use a checkout to run it. See the
 
 ## Tracking solver
 
-HOCT uses tracksdata's ILP solver. Gurobi is included as a dependency and needs
-a valid licence. The solver attempts SCIP as a fallback when Gurobi is
-unavailable; the fallback must be available in your environment. A successful
-package installation alone does not guarantee that a particular solver is usable.
+HOCT uses tracksdata's ILP solver. It tries Gurobi first and falls back to
+SCIP. Gurobi is installed as a dependency but needs a licence, which is free
+for academic use. Without one, each run logs
+`Solver failed with Gurobi, trying Scip ... Gurobi license is not available`
+and solves with SCIP. The result is valid; Gurobi is usually faster on large
+problems.
+
+To use SCIP directly and skip the warning, set `solver_preference` in a solver
+configuration:
+
+```bash
+hoct init-config -o solver.yaml
+# edit solver.yaml: solver_preference: scip
+hoct track images.tif segmentation.tif -o tracks.geff --config solver.yaml
+```
+
+```python
+from hoct.tracking import ILPSolverConfig
+
+config = ILPSolverConfig.default().model_copy(update={"solver_preference": "scip"})
+```
 
 ## Models and devices
 
@@ -48,6 +65,6 @@ it. Available names include `general_v1`, `ctc_v0`, and `general_v0`; use
 `hoct.available_models()` to query the registry. A local TorchScript `.pt` path
 also works. Set `HOCT_CACHE_DIR` to choose the download directory.
 
-The CLI tries CUDA and falls back when it is unavailable. Choose `--device cpu`
-or `--device mps` explicitly if appropriate. In Python, pass an available device
-to `load_model(device=...)`; the Python loader does not automatically select one.
+The CLI (`--device`), `load_model(device=...)`, and `predict(device=...)` default
+to `auto`, which uses CUDA, then Apple MPS, then CPU. Pass `cuda`, `mps`, or
+`cpu` to choose explicitly; an unavailable GPU falls back to CPU with a warning.

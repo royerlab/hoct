@@ -70,6 +70,9 @@ jobs:
       # CI, so the data/model/solver tests skip; the unit tests and the
       # download mechanism (served from a local HTTP server) still run.
       - name: Run tests with coverage
+        env:
+          # Print a traceback if the interpreter crashes, including at shutdown.
+          PYTHONFAULTHANDLER: "1"
         run: uv run pytest --cov=hoct --cov-report=xml -q
 
       - name: Upload coverage to Codecov
