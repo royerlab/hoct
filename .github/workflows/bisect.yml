@@ -1,0 +1,39 @@
+name: bisect-crash
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  bisect:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: baseline, py: "3.12", pin: ""}
+          - {name: py3123, py: "3.12.3", pin: ""}
+          - {name: all-old, py: "3.12", pin: "-r .github/bisect-old-constraints.txt"}
+          - {name: tracksdata, py: "3.12", pin: "tracksdata==0.1.0rc12"}
+          - {name: ilpy, py: "3.12", pin: "ilpy==0.6.0"}
+          - {name: psygnal, py: "3.12", pin: "psygnal==0.16.1"}
+          - {name: zarr-numcodecs, py: "3.12", pin: "zarr==3.4.0 numcodecs==0.15.2"}
+          - {name: blosc2, py: "3.12", pin: "blosc2==4.14.1"}
+          - {name: msgspec, py: "3.12", pin: "msgspec==0.22.0"}
+          - {name: bioio, py: "3.12", pin: "bioio==3.7.0 bioio-base==3.6.0 bioio-tifffile==1.3.1"}
+          - {name: dask, py: "3.12", pin: "dask==2026.8.0 distributed==2026.8.0"}
+          - {name: imagecodecs, py: "3.12", pin: "imagecodecs==2026.10.10 tifffile==2026.11.8"}
+    name: bisect (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.py }}
+      - run: uv sync --extra dev
+      - if: matrix.pin != ''
+        run: uv pip install ${{ matrix.pin }}
+      - run: uv pip list 2>/dev/null | grep -E "^(tracksdata|psygnal|ilpy|zarr|numcodecs|blosc2|msgspec) " || true
+      - run: uv run --no-sync python --version
+      - env:
+          PYTHONFAULTHANDLER: "1"
+        run: uv run --no-sync pytest -q -p no:cacheprovider
