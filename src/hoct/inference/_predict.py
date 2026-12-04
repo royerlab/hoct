@@ -283,10 +283,8 @@ def model_predict(
     >>> model_predict(model, ds)
     >>>
     >>> # Run inference with custom config
-    >>> config = ILPSolverConfig(
-    ...     appearance_weight=2.0,
-    ...     division_weight=1e6,  # Disable divisions
-    ...     tracklet_solver=True,
+    >>> config = ILPSolverConfig.default().model_copy(
+    ...     update={"appearance_weight": 2.0, "division_weight": 1e6}  # Disable divisions
     ... )
     >>> model_predict(model, ds, solver_config=config)
     """

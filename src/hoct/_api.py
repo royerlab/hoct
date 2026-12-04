@@ -1,11 +1,14 @@
 """High-level prediction API for HOCT inference from raw images and labels."""
 
+import os
+
 import polars as pl
 import tracksdata as td
 from numpy.typing import ArrayLike
 from tracksdata.functional import TilingScheme
 
 from hoct._logging import LOG
+from hoct._models import load_model
 from hoct.data import FrameDataset, GraphConcatDataset, TiledRoiDataset
 from hoct.data._transforms import Affine, Flip, Standardize
 from hoct.features import REGIONPROPS, create_graph
@@ -139,6 +142,7 @@ def _create_dataset(
     tiling_scheme: TilingScheme | None = None,
     window_size: int = 5,
     test_time_augs: int = 0,
+    scale: tuple[float, ...] | None = None,
 ) -> FrameDataset | TiledRoiDataset | GraphConcatDataset:
     """
     Create a dataset from a graph.
@@ -153,23 +157,47 @@ def _create_dataset(
         The window size to use for the dataset.
     test_time_augs : int, default=0
         The number of test time augmentations to use for the dataset.
+    scale : tuple[float, ...] | None, default=None
+        Physical spacing (t, [z,] y, x) to apply to dataset spatial features.
+        The scaling is deterministic; ``t`` is used for graph construction and
+        is not applied to spatial dataframe features.
 
     Returns
     -------
     FrameDataset | TiledRoiDataset | GraphConcatDataset
         The created dataset.
     """
-    if test_time_augs > 0:
-        df_transforms = [
-            Flip(columns=["z", "y", "x"], p=0.5),
+    df_transforms = []
+    if scale is not None:
+        spatial_scale: tuple[float, ...] = scale[1:]
+        if len(spatial_scale) == 2:
+            # 2D+t inputs have a singleton z axis in the graph.
+            spatial_scale = (1.0, *spatial_scale)
+        elif len(spatial_scale) != 3:
+            raise ValueError(f"Scale must have 3 or 4 elements (t, [z,] y, x), got {len(scale)}")
+
+        # Scaling is a data transform rather than just an edge-construction
+        # parameter.  Use fixed ranges so every dataset item receives the same
+        # physical scaling before any optional random test-time augmentation.
+        df_transforms.append(
             Affine(
-                degree_range=(-180, 180),
-                scale_range=(1, 1),
+                degree_range=(0, 0),
+                scale_range=[(value, value) for value in spatial_scale],
                 shear_range=((0, 0), (0, 0)),
-            ),
-        ]
-    else:
-        df_transforms = []
+            )
+        )
+
+    if test_time_augs > 0:
+        df_transforms.extend(
+            [
+                Flip(columns=["z", "y", "x"], p=0.5),
+                Affine(
+                    degree_range=(-180, 180),
+                    scale_range=[(1, 1), (1, 1), (1, 1)],
+                    shear_range=((0, 0), (0, 0)),
+                ),
+            ]
+        )
 
     if tiling_scheme is not None:
         LOG.info("Creating tiled ROI dataset")
@@ -197,7 +225,7 @@ def _create_dataset(
 
 
 def predict(
-    model: EdgeModel,
+    model: EdgeModel | str | os.PathLike[str] | None = None,
     *,
     graph: td.graph.BaseGraph | None = None,
     labels: ArrayLike | None = None,
@@ -211,91 +239,101 @@ def predict(
     tiling_scheme: TilingScheme | None = None,
     test_time_augs: int = 0,
     return_solution: bool = True,
-) -> td.graph.InMemoryGraph | None:
+    device: str = "auto",
+) -> td.graph.BaseGraph | None:
     """
-    Run end-to-end cell tracking prediction from raw data.
+    Track cells from a segmentation time series (or a candidate graph).
 
-    This is the main high-level API for HOCT inference. It takes raw segmentation
-    labels (and optionally intensity images), creates a candidate tracking graph,
-    runs the neural network to predict edge probabilities and orphan probabilities,
-    and solves the tracking problem using ILP optimization.
+    This is the main high-level API for HOCT inference. It builds a candidate
+    tracking graph from the segmentation labels (and optional intensity
+    images), runs the neural network to score candidate links, and solves the
+    tracking problem with an ILP solver.
 
     Parameters
     ----------
-    model : EdgeModel
-        Trained HOCT edge prediction model (PyTorch JIT or regular model).
+    model : EdgeModel | str | os.PathLike | None
+        A model returned by :func:`hoct.load_model`, a registered model name
+        (see :func:`hoct.available_models`), or a path to a ``.pt``
+        checkpoint. ``None`` (default) loads the default pre-trained model,
+        downloading it on first use.
     graph : td.graph.BaseGraph | None
-        Graph with features ready for prediction.
+        Candidate graph from :func:`hoct.features.create_graph`. When given,
+        ``labels``, ``images`` and the graph-construction parameters are
+        ignored. The graph is updated in place with the predicted
+        ``similarity`` (edges) and ``orphan_prob`` (nodes) attributes.
     labels : ArrayLike | None
-        Segmentation labels of shape (T, [Z,] Y, X)
+        Segmentation of shape ``(T, Y, X)`` or ``(T, Z, Y, X)``: one integer
+        id per object and frame, ``0`` for background. NumPy or Dask arrays,
+        e.g. from :func:`hoct.load_array`. Required when ``graph`` is None.
     images : ArrayLike | None
-        Optional intensity images of shape (T, [Z,] Y, X).
-    solver_config : ILPSolverConfig | None, default=None
-        Configuration for the ILP tracking solver. If None, uses defaults.
+        Optional raw intensity images with the same shape as ``labels``. They
+        are normalized internally; do not normalize them beforehand.
+    solver_config : ILPSolverConfig | None
+        ILP solver configuration. ``None`` uses ``ILPSolverConfig.default()``.
     distance_threshold : float
-        Maximum distance for creating candidate edges.
+        Maximum distance between linked objects, in pixels (or physical units
+        when ``scale`` is given). CLI: ``--max-distance``.
     n_neighbors : int
-        Maximum number of neighbors to connect per node.
+        Maximum number of candidate links per object and frame. CLI: ``--neighbors``.
     max_delta_t : int
-        Maximum temporal gap for edges.
+        Maximum number of frames a link may skip. A cell missing for more
+        frames than this starts a new track. CLI: ``--max-dt``.
     scale : tuple[float, ...] | None
-        Physical spacing (t, [z,] y, x). If None, uses isotropic spacing.
+        Physical spacing, one value per axis of ``labels``: ``(t, y, x)`` for
+        2D+t or ``(t, z, y, x)`` for 3D+t. ``None`` means isotropic unit
+        spacing. CLI: ``--scale``.
     window_size : int
-        Temporal window size for the frame dataset. Only used if tiling_scheme is None.
+        Temporal window size for the frame dataset. Only used if
+        ``tiling_scheme`` is None.
     tiling_scheme : TilingScheme | None
-        Optional tiling scheme for spatially tiled inference. If provided, uses TiledRoiDataset
-        instead of FrameDataset. Useful for large volumes that don't fit in memory.
+        Optional tiling scheme for spatially tiled inference, for candidate
+        graphs too large to fit in GPU memory at once.
     test_time_augs : int
-        Number of test time augmentations to apply. If 0, no augmentations are applied.
-        If > 0, a random augmentation is applied for each augmentation.
+        Number of random test-time augmentations averaged together. ``0``
+        disables them; larger values are slower but can be more accurate.
     return_solution : bool
-        Whether to return the solution graph or not.
+        Return the solution graph. If False, only update ``graph`` in place
+        and return None.
+    device : str
+        Device used when ``model`` is not an already loaded model. ``"auto"``
+        picks CUDA, then Apple MPS, then CPU.
 
     Returns
     -------
-    td.graph.InMemoryGraph
-        Solved tracking graph with 'solution' attributes on nodes and edges.
-        Nodes and edges with solution=True form the final tracking result.
+    td.graph.BaseGraph | None
+        Solution graph (a tracksdata graph view) holding only the selected
+        detections and links. Each node has a ``tracklet_id`` attribute (one
+        id per track segment between divisions), plus ``t``, ``z``, ``y``,
+        ``x`` and the segmentation ``mask``. 2D+t inputs get ``z = 0``.
 
     Examples
     --------
-    >>> import torch
-    >>> import numpy as np
-    >>> from hoct import predict
+    >>> import hoct
+    >>> images = hoct.load_array("01")  # folder of frames, or a TIFF/Zarr file
+    >>> labels = hoct.load_array("01_ERR_SEG")
+    >>> solution = hoct.predict(images=images, labels=labels)
+    >>>
+    >>> # One row per tracked detection
+    >>> solution.node_attrs(attr_keys=["t", "y", "x", "tracklet_id"])
+    >>>
+    >>> # Save as GEFF or as a CTC result folder
+    >>> solution.to_geff("tracks.geff")
+    >>> hoct.save_ctc(solution, "01_RES")
+    >>>
+    >>> # Change a solver parameter, keeping the other defaults
     >>> from hoct.tracking import ILPSolverConfig
     >>>
-    >>> # Load model
-    >>> model = torch.jit.load("hoct_model.pt")
-    >>>
-    >>> # Create synthetic labels
-    >>> labels = np.random.randint(0, 20, size=(10, 256, 256))
-    >>>
-    >>> # Run prediction with default settings
-    >>> graph = predict(model, labels=labels)
-    >>>
-    >>> # Access solution
-    >>> solution_nodes = graph.node_attrs(["solution"])
-    >>> solution_edges = graph.edge_attrs(["solution"])
-    >>>
-    >>> # Run with custom solver config
-    >>> config = ILPSolverConfig(
-    ...     appearance_weight=2.0,
-    ...     division_weight=1e6,  # disable divisions
-    ...     delta_t_weight=0.5,
-    ... )
-    >>> graph = predict(model, labels=labels, solver_config=config)
+    >>> config = ILPSolverConfig.default().model_copy(update={"division_weight": 1e6})
+    >>> solution = hoct.predict(images=images, labels=labels, solver_config=config)
 
     Notes
     -----
     This function performs the following steps:
-    1. Creates candidate tracking graph from labels using hoct.features.create_graph
-    2. Creates dataset (FrameDataset or TiledRoiDataset depending on tiling_scheme)
-    3. Runs model inference to predict edge similarities and orphan probabilities
-    4. Solves tracking using ILP optimization
-    5. Returns graph with solution attributes
 
-    When tiling_scheme is provided, the function uses TiledRoiDataset for spatially tiled
-    inference, which is useful for large volumes that cannot fit in GPU memory at once.
+    1. Creates the candidate graph with :func:`hoct.features.create_graph`.
+    2. Creates a dataset (FrameDataset or TiledRoiDataset, depending on ``tiling_scheme``).
+    3. Runs model inference to predict link similarities and orphan probabilities.
+    4. Solves tracking with ILP optimization.
     """
     if solver_config is None:
         solver_config = ILPSolverConfig.default()
@@ -303,6 +341,8 @@ def predict(
     LOG.info("Starting HOCT prediction pipeline")
 
     if graph is None:
+        if labels is None:
+            raise ValueError("Pass either `labels` (segmentation time series) or a candidate `graph`.")
         LOG.info("Creating candidate tracking graph")
         graph = create_graph(
             labels=labels,
@@ -323,14 +363,23 @@ def predict(
 
     if graph.num_edges() == 0:
         LOG.warning("Candidate graph has no edges; returning detections without links")
-        return graph if return_solution else None
+        if not return_solution:
+            return None
+        if graph.num_nodes() > 0:  # tracksdata rejects empty graphs
+            graph.assign_tracklet_ids()
+        return graph
 
-    dataset = _create_dataset(graph, tiling_scheme, window_size, test_time_augs)
+    # Loaded after graph creation so inputs without candidate links never need the model.
+    if model is None or isinstance(model, str | os.PathLike):
+        model = load_model(model, device=device)
+
+    dataset = _create_dataset(graph, tiling_scheme, window_size, test_time_augs, scale)
 
     LOG.info("Running model inference and solving tracking")
     solution_graph = model_predict(model, dataset, solver_config=solver_config, return_solution=return_solution)
 
     if solution_graph is not None:
+        solution_graph.assign_tracklet_ids()
         LOG.info(f"Solution: {solution_graph.num_nodes()} nodes, {solution_graph.num_edges()} edges")
 
     return solution_graph

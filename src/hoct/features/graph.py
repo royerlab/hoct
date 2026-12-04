@@ -14,7 +14,8 @@ from hoct.features.features import add_border_dist, add_delta_t, add_is_div, nor
 
 LABEL_ID_KEY = "label_id"
 _SPATIAL_KEYS = ("z", "y", "x")
-_SCALED_SPATIAL_KEYS = tuple(f"scaled_{key}" for key in _SPATIAL_KEYS)
+_POSITION_KEYS = (td.DEFAULT_ATTR_KEYS.T, *_SPATIAL_KEYS)
+_SCALED_POSITION_KEYS = tuple(f"scaled_{key}" for key in _POSITION_KEYS)
 
 
 def label_id(region: Any) -> int:
@@ -76,7 +77,7 @@ def create_graph(
     *,
     distance_threshold: float,
     n_neighbors: int,
-    delta_t: float,
+    delta_t: int,
     scale: tuple[float, ...] | None = None,
     images: ArrayLike | None = None,
     normalize_images: bool = True,
@@ -85,7 +86,7 @@ def create_graph(
     out_graph: td.graph.BaseGraph | None = None,
 ) -> td.graph.InMemoryGraph:
     """
-    Creates a graph from segmentation labels and optional intensity images.
+    Creates a candidate tracking graph from segmentation labels and optional intensity images.
 
     This function supports both training (with ground truth) and inference (without ground truth) modes.
 
@@ -93,14 +94,18 @@ def create_graph(
     ----------
     labels : ArrayLike
         Segmentation labels of shape (T, [Z,] Y, X) where T is time.
-    distance_threshold : float, default=200.0
-        Maximum distance for creating candidate edges.
+    distance_threshold : float
+        Maximum distance between candidate links, in pixels (or physical units
+        when ``scale`` is given). :func:`hoct.predict` uses 300.
     n_neighbors : int
-        Number of nearest neighbors to connect per node.
-    delta_t : float
-        Maximum temporal gap for edges.
-    scale : tuple[float, ...]
-        Physical spacing (t, [z,] y, x). If None, inferred from data dimensions.
+        Number of nearest neighbors to connect per node and frame.
+        :func:`hoct.predict` uses 5.
+    delta_t : int
+        Maximum number of frames a candidate link may span (``max_delta_t``
+        in :func:`hoct.predict`, ``--max-dt`` in the CLI). :func:`hoct.predict` uses 3.
+    scale : tuple[float, ...] | None
+        Physical spacing, one value per axis of ``labels``: ``(t, y, x)`` for
+        2D+t or ``(t, z, y, x)`` for 3D+t. If None, unit spacing is used.
     images : ArrayLike | None
         Optional intensity images of shape (T, [Z,] Y, X).
         If None, only geometric features are computed.
@@ -126,9 +131,14 @@ def create_graph(
 
     Notes
     -----
-    - For 2D+t data (T, Y, X), automatically adds a singleton Z dimension
-    - Scale is inferred as (1, 1, 1, 1) if not provided
-    - Ground truth features are only added if gt_graph is provided
+    - For 2D+t data (T, Y, X), a singleton Z dimension is added internally,
+      so nodes always have a ``z`` attribute (``0`` for 2D inputs).
+    - Ground truth features are only added if gt_graph is provided.
+
+    Examples
+    --------
+    >>> from hoct.features import create_graph
+    >>> graph = create_graph(labels, images=images, distance_threshold=300, n_neighbors=5, delta_t=3)
     """
     if out_graph is None:
         graph = td.graph.InMemoryGraph()
@@ -155,10 +165,10 @@ def create_graph(
     if scale is None:
         scale = (1.0,) * original_ndim
     elif len(scale) != original_ndim:
-        expected_axes = "t, y, x" if original_ndim == 3 else "t, z, y, x"
+        axes = "(t, y, x)" if original_ndim == 3 else "(t, z, y, x)"
         raise ValueError(
-            f"Scale must have {original_ndim} elements ({expected_axes}) for labels with shape {labels.shape}, "
-            f"got {len(scale)}"
+            f"`scale` must have one value per axis of the {original_ndim}D labels {axes}, "
+            f"got {len(scale)}: {tuple(scale)}"
         )
 
     # Handle 2D vs 3D data
@@ -200,18 +210,19 @@ def create_graph(
         if key not in graph.node_attr_keys():
             graph.add_node_attr_key(key, dtype, default)
 
-    # Persist scaled spatial positions for candidate generation without altering
+    # Persist scaled positions for candidate generation without altering
     # the raw coordinates consumed by the model.
-    node_ids = list(graph.node_ids())
-    node_attrs = graph.node_attrs(attr_keys=[td.DEFAULT_ATTR_KEYS.NODE_ID, *_SPATIAL_KEYS])
-    scaled_attrs = {
-        scaled_key: (node_attrs[spatial_key] * scale[index + 1]).to_numpy()
-        for index, (spatial_key, scaled_key) in enumerate(zip(_SPATIAL_KEYS, _SCALED_SPATIAL_KEYS, strict=True))
-    }
-    for scaled_key in _SCALED_SPATIAL_KEYS:
-        if scaled_key not in graph.node_attr_keys():
-            graph.add_node_attr_key(scaled_key, pl.Float64, 0.0)
-    graph.update_node_attrs(attrs=scaled_attrs, node_ids=node_ids)
+    node_attrs = graph.node_attrs(attr_keys=[td.DEFAULT_ATTR_KEYS.NODE_ID, *_POSITION_KEYS])
+    for key in _SCALED_POSITION_KEYS:
+        if key not in graph.node_attr_keys():
+            graph.add_node_attr_key(key, pl.Float32, 0.0)
+    graph.update_node_attrs(
+        attrs={
+            scaled_key: (node_attrs[key] * scale[i]).to_list()
+            for i, (key, scaled_key) in enumerate(zip(_POSITION_KEYS, _SCALED_POSITION_KEYS, strict=True))
+        },
+        node_ids=node_attrs[td.DEFAULT_ATTR_KEYS.NODE_ID].to_list(),
+    )
 
     if images is None:
         for prop in REGIONPROPS:
@@ -225,7 +236,7 @@ def create_graph(
             n_neighbors=n_neighbors,
             delta_t=delta_t,
             neighbors_per_frame=True,
-            attr_keys=_SCALED_SPATIAL_KEYS,
+            attr_keys=list(_SCALED_POSITION_KEYS),
         ).add_edges(graph)
 
         # Add required features

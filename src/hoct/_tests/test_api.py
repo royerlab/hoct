@@ -4,9 +4,11 @@ Tests focus on important behavioral aspects of graph creation API.
 """
 
 import numpy as np
+import polars as pl
 import pytest
 import tracksdata as td
 
+import hoct._api as api
 from hoct import predict, solution_to_tracking_result
 from hoct.features.constants import REGIONPROPS
 from hoct.features.graph import create_graph
@@ -101,6 +103,25 @@ class TestCreateGraphFromLabels:
         edge_attrs = graph.edge_attr_keys()
         assert "edge_is_gt" not in edge_attrs
 
+    def test_scaled_position_attributes_are_registered(self, synthetic_2d_labels):
+        """Test that scaled positions are available to candidate edge creation."""
+        graph = create_graph(
+            labels=synthetic_2d_labels,
+            distance_threshold=300.0,
+            n_neighbors=5,
+            delta_t=3,
+            scale=(2.0, 3.0, 4.0),
+        )
+
+        node_attrs = graph.node_attr_keys()
+        assert {"scaled_t", "scaled_z", "scaled_y", "scaled_x"}.issubset(node_attrs)
+
+        attrs = graph.node_attrs(attr_keys=["t", "z", "y", "x", "scaled_t", "scaled_z", "scaled_y", "scaled_x"])
+        assert attrs["scaled_t"].to_list() == pytest.approx([2.0 * value for value in attrs["t"].to_list()])
+        assert attrs["scaled_z"].to_list() == pytest.approx([0.0] * len(attrs))
+        assert attrs["scaled_y"].to_list() == pytest.approx([3.0 * value for value in attrs["y"].to_list()])
+        assert attrs["scaled_x"].to_list() == pytest.approx([4.0 * value for value in attrs["x"].to_list()])
+
     def test_preserves_sparse_and_reused_label_ids(self):
         labels = np.zeros((2, 16, 16), dtype=np.uint32)
         labels[0, 1:4, 1:4] = 7
@@ -135,8 +156,8 @@ class TestCreateGraphFromLabels:
     @pytest.mark.parametrize(
         ("shape", "scale", "expected"),
         [
-            ((2, 8, 8), (1.0, 1.0, 1.0, 1.0), "3 elements"),
-            ((2, 3, 8, 8), (1.0, 1.0, 1.0), "4 elements"),
+            ((2, 8, 8), (1.0, 1.0, 1.0, 1.0), "3D labels"),
+            ((2, 3, 8, 8), (1.0, 1.0, 1.0), "4D labels"),
         ],
     )
     def test_scale_length_is_validated_for_original_dimensions(self, shape, scale, expected):
@@ -195,6 +216,50 @@ class TestCreateGraphFromLabels:
         assert result.similarities.shape == (0,)
 
 
+class TestCreateDataset:
+    """Tests for dataset-level data transforms."""
+
+    def test_scale_is_applied_deterministically(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class DummyDataset:
+            def __init__(self, **kwargs: object) -> None:
+                self.df_transforms = kwargs["df_transforms"]
+
+        monkeypatch.setattr(api, "FrameDataset", DummyDataset)
+        dataset = api._create_dataset(graph=object(), scale=(1.0, 2.0, 3.0, 4.0))
+
+        assert len(dataset.df_transforms) == 1
+        data = pl.DataFrame(
+            {
+                "z": [0.0, 1.0, 2.0],
+                "y": [0.0, 1.0, 2.0],
+                "x": [0.0, 1.0, 2.0],
+                "area": [1.0, 2.0, 3.0],
+            }
+        )
+        transformed = dataset.df_transforms[0](data)
+
+        assert transformed["z"].to_list() == pytest.approx([0.0, 2.0, 4.0])
+        assert transformed["y"].to_list() == pytest.approx([0.0, 3.0, 6.0])
+        assert transformed["x"].to_list() == pytest.approx([0.0, 4.0, 8.0])
+        assert transformed["area"].to_list() == pytest.approx([24.0, 48.0, 72.0])
+        assert transformed.equals(dataset.df_transforms[0](data))
+
+    def test_scale_adds_singleton_z_for_2d_data(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class DummyDataset:
+            def __init__(self, **kwargs: object) -> None:
+                self.df_transforms = kwargs["df_transforms"]
+
+        monkeypatch.setattr(api, "FrameDataset", DummyDataset)
+        dataset = api._create_dataset(graph=object(), scale=(1.0, 2.0, 3.0))
+        data = pl.DataFrame({"y": [0.0, 1.0], "x": [0.0, 1.0], "area": [1.0, 2.0]})
+
+        transformed = dataset.df_transforms[0](data)
+
+        assert transformed["y"].to_list() == pytest.approx([0.0, 2.0])
+        assert transformed["x"].to_list() == pytest.approx([0.0, 3.0])
+        assert transformed["area"].to_list() == pytest.approx([6.0, 12.0])
+
+
 class TestSolverConfig:
     """Tests for ILPSolverConfig validation and immutability."""
 
@@ -214,3 +279,39 @@ class TestSolverConfig:
         """Test that zero/negative timeout is rejected."""
         with pytest.raises(Exception):  # noqa: B017
             ILPSolverConfig(timeout=0.0)
+
+
+def test_create_graph_rejects_scale_with_wrong_length(synthetic_2d_labels):
+    """A 2D+t input needs three scale values; the error should say so."""
+    with pytest.raises(ValueError, match=r"one value per axis of the 3D labels \(t, y, x\), got 4"):
+        create_graph(
+            labels=synthetic_2d_labels,
+            distance_threshold=300.0,
+            n_neighbors=5,
+            delta_t=3,
+            scale=(1.0, 2.0, 0.5, 0.5),
+        )
+
+
+def test_predict_requires_labels_or_graph():
+    with pytest.raises(ValueError, match="labels"):
+        api.predict(object())
+
+
+def test_predict_loads_model_from_name(monkeypatch):
+    """A model name (or None) is resolved with ``load_model``."""
+    calls = []
+
+    def fake_load_model(model, *, device):
+        calls.append((model, device))
+        raise RuntimeError("stop")
+
+    labels = np.zeros((2, 8, 8), dtype=np.int32)
+    labels[:, 2:4, 2:4] = 1  # one linkable object, so prediction needs the model
+
+    monkeypatch.setattr(api, "load_model", fake_load_model)
+    with pytest.raises(RuntimeError, match="stop"):
+        api.predict("ctc_v0", labels=labels, device="cpu")
+    with pytest.raises(RuntimeError, match="stop"):
+        api.predict(labels=labels)
+    assert calls == [("ctc_v0", "cpu"), (None, "auto")]

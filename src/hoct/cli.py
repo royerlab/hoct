@@ -16,8 +16,8 @@ from tracksdata.functional import TilingScheme
 
 from hoct import __version__
 from hoct._api import predict as predict_from_graph
-from hoct._io import is_frame_folder, load_array
-from hoct._models import DEFAULT_MODEL, resolve_model
+from hoct._io import is_frame_folder, load_array, save_ctc
+from hoct._models import DEFAULT_MODEL, load_model, resolve_device, resolve_model
 from hoct.data import FrameDataset
 from hoct.features import REGIONPROPS, create_graph
 from hoct.inference import model_predict
@@ -31,17 +31,6 @@ def _fix_inertia_tensor(graph: td.graph.BaseGraph) -> None:
         pl.Array(pl.Float32, (3, 3)),
         np.zeros((3, 3), dtype=np.float32),
     )
-
-
-def _resolve_device(device: str) -> str:
-    """Return ``device`` if available, falling back to CPU with a console warning."""
-    if device == "cuda" and not torch.cuda.is_available():
-        console.print("[yellow]Warning: CUDA not available, falling back to CPU[/yellow]")
-        return "cpu"
-    if device == "mps" and not torch.backends.mps.is_available():
-        console.print("[yellow]Warning: MPS not available, falling back to CPU[/yellow]")
-        return "cpu"
-    return device
 
 
 def _load_solver_config(config_path: Path | None) -> ILPSolverConfig:
@@ -60,11 +49,10 @@ def _load_jit_model(model: Path | str | None, device: str) -> torch.jit.ScriptMo
     """Resolve a model (path, registered name, or default) and load it in eval mode."""
     if model is None:
         console.print(f"No model given; using default pre-trained model: {DEFAULT_MODEL}")
-    model_path = resolve_model(model)
-    console.print(f"\nLoading model from: {model_path}")
-    module = torch.jit.load(model_path, map_location=device).to(device)
-    module.eval()
-    console.print(f"Model loaded on device: {device}")
+    resolved = resolve_device(device)  # warns when falling back to CPU
+    console.print(f"\nLoading model from: {resolve_model(model)}")
+    module = load_model(model, device=resolved)
+    console.print(f"Model loaded on device: {resolved}")
     return module
 
 
@@ -147,8 +135,8 @@ def _save_graph(
         Replace ``output`` if it already exists; otherwise abort.
     output_format
         ``geff`` (default) or ``ctc``. CTC writes a Cell Tracking Challenge
-        ground-truth folder (label TIFFs + ``man_track.txt``) using the
-        ``tracklet_id`` node attribute.
+        result folder (``maskNNN.tif`` + ``res_track.txt``) with
+        :func:`hoct.save_ctc`.
     shape
         Volume shape ``(T, [Z,] Y, X)`` used by the CTC writer to rasterize
         masks. Ignored for GEFF; required for CTC unless the graph metadata
@@ -164,17 +152,25 @@ def _save_graph(
             raise typer.Exit(code=1)
         shutil.rmtree(output)
 
-    if is_solution:
-        graph.assign_tracklet_ids()
-
     if output_format is OutputFormat.GEFF:
+        if is_solution:
+            graph.assign_tracklet_ids()
         graph.to_geff(str(output))
     elif output_format is OutputFormat.CTC:
-        graph.to_ctc(output_dir=output, shape=shape, overwrite=True)
+        save_ctc(graph, output, shape=shape, overwrite=True)
     else:  # pragma: no cover - guarded by Enum
         raise ValueError(f"Unknown output format: {output_format}")
 
+    if is_solution:
+        _print_summary(graph)
     console.print("[bold green]✓ Results saved successfully![/bold green]")
+
+
+def _print_summary(graph: td.graph.BaseGraph) -> None:
+    """Print the number of tracked cells, tracks, and divisions in a solution graph."""
+    n_tracks = graph.node_attrs(attr_keys=["tracklet_id"])["tracklet_id"].n_unique()
+    n_divisions = len(graph.dividing_nodes())
+    console.print(f"Tracking result: {graph.num_nodes()} detections in {n_tracks} tracks with {n_divisions} divisions.")
 
 
 app = typer.Typer(
@@ -210,7 +206,9 @@ def predict(
     ),
     overwrite: bool = typer.Option(False, "--overwrite", "-ow", help="Overwrite output directory"),
     window_size: int = typer.Option(5, "--window", "-w", help="Temporal window size for frame dataset"),
-    device: str = typer.Option("cuda", "--device", "-d", help="Device to use: 'cuda', 'mps', or 'cpu'"),
+    device: str = typer.Option(
+        "auto", "--device", "-d", help="Device: 'auto' (CUDA, then MPS, then CPU), 'cuda', 'mps', or 'cpu'"
+    ),
     output_format: OutputFormat = typer.Option(
         OutputFormat.GEFF,
         "--format",
@@ -259,7 +257,6 @@ def predict(
     time_points = ds.graph.time_points()
     console.print(f"Time frames: {min(time_points)} - {max(time_points)}")
 
-    device = _resolve_device(device)
     model = _load_jit_model(model_path, device)
 
     # Run prediction
@@ -288,7 +285,9 @@ def track(
         help=f"Checkpoint path or registered model name. Default: '{DEFAULT_MODEL}' (auto-downloaded).",
         dir_okay=False,
     ),
-    output: Path = typer.Option(..., "--output", "-o", help="Output GEFF directory"),
+    output: Path = typer.Option(
+        ..., "--output", "-o", help="Output path: a GEFF directory, or a CTC folder with '--format ctc'"
+    ),
     overwrite: bool = typer.Option(False, "--overwrite", "-ow", help="Overwrite output directory"),
     full_graph: bool = typer.Option(
         False,
@@ -298,7 +297,9 @@ def track(
     config_path: Path | None = typer.Option(
         None, "--config", "-c", help="Path to ILP solver config YAML file", exists=True, dir_okay=False
     ),
-    device: str = typer.Option("cuda", "--device", "-d", help="Device to use: 'cuda', 'mps', or 'cpu'"),
+    device: str = typer.Option(
+        "auto", "--device", "-d", help="Device: 'auto' (CUDA, then MPS, then CPU), 'cuda', 'mps', or 'cpu'"
+    ),
     window_size: int = typer.Option(5, "--window", "-w", help="Temporal window size for frame dataset"),
     distance_threshold: float = typer.Option(
         300.0, "--max-distance", help="Maximum spatial distance for candidate edges"
@@ -308,7 +309,10 @@ def track(
     scale: list[float] | None = typer.Option(
         None,
         "--scale",
-        help="Physical voxel size as 't y x' (2D+t) or 't z y x' (3D+t). Repeat the flag for each value.",
+        help=(
+            "Physical voxel size, one flag per axis: 3 values 't y x' for 2D+t or 4 values 't z y x' "
+            "for 3D+t, e.g. '--scale 1 --scale 0.5 --scale 0.5'."
+        ),
     ),
     output_format: OutputFormat = typer.Option(
         OutputFormat.GEFF,
@@ -331,15 +335,18 @@ def track(
     Run end-to-end tracking from raw images and segmentation labels.
 
     Reads the images and segmentation, builds the candidate graph, runs the
-    model, solves tracking, and writes a GEFF directory.
+    model, solves tracking, and writes a GEFF directory (or a CTC result
+    folder with '--format ctc').
 
     Both inputs accept a single file (TIFF), a Zarr/OME-Zarr store (whole time
     series), or a folder of single-frame files (sorted alphabetically). They
     must use the same layout — single input with single input, or frame folder
     with frame folder.
 
-    Example:
-        hoct track images.tif segmentation.tif -m model.pt -o tracks.geff
+    Examples:
+        hoct track images.tif segmentation.tif -o tracks.geff
+
+        hoct track 01/ 01_ERR_SEG/ -o 01_RES --format ctc
     """
     console.print(Panel.fit("HOCT - Track from Images", style="bold blue"))
 
@@ -373,7 +380,13 @@ def track(
         console.print(f"[red]Image shape {images.shape} does not match segmentation shape {labels.shape}.[/red]")
         raise typer.Exit(code=1)
 
-    device = _resolve_device(device)
+    if scale and len(scale) != labels.ndim:
+        axes = "t y x" if labels.ndim == 3 else "t z y x"
+        console.print(
+            f"[red]--scale needs {labels.ndim} values ({axes}) for {labels.ndim - 1}D+t data, got {len(scale)}.[/red]"
+        )
+        raise typer.Exit(code=1)
+
     model = _load_jit_model(model_path, device)
 
     console.print("\nBuilding candidate tracking graph...")
@@ -394,6 +407,7 @@ def track(
         model,
         graph=candidate_graph,
         solver_config=solver_config,
+        scale=tuple(scale) if scale else None,
         window_size=window_size,
         tiling_scheme=tiling_scheme,
         return_solution=True,
@@ -405,9 +419,7 @@ def track(
 
     console.print(f"\nSaving results to: {output}")
     graph_to_save = candidate_graph if full_graph else solution_graph
-    # ``create_graph`` records a 4D (T, Z, Y, X) shape in metadata even for 2D+t
-    # inputs, so we prefer that over ``labels.shape`` for the CTC writer.
-    shape = candidate_graph.metadata.get("shape", labels.shape)
+    shape = tuple(labels.shape)
     _save_graph(graph_to_save, output, overwrite, output_format=output_format, shape=shape, is_solution=not full_graph)
 
 

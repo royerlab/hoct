@@ -355,8 +355,10 @@ def test_track_ctc_format_writes_label_tiffs_and_track_table(tmp_path, model_pat
     assert len(masks) > 0, "CTC export must write per-frame label TIFFs"
 
     arr = tifffile.imread(masks[0])
-    # CTC label TIFFs have the spatial shape of the input frames (here: 64x64).
-    assert arr.shape[-2:] == (64, 64), f"unexpected CTC mask shape: {arr.shape}"
+    # CTC tools expect 2D 16-bit label images for 2D+t inputs.
+    assert arr.shape == (64, 64), f"unexpected CTC mask shape: {arr.shape}"
+    assert arr.dtype == np.uint16
+    assert "tracks with" in result.stdout, "track should print a result summary"
 
 
 def test_track_ctc_with_full_graph_is_rejected(tmp_path, model_path, movie_2d_files):
@@ -454,3 +456,20 @@ def test_track_missing_image_path_fails(tmp_path, model_path, movie_2d_files):
     )
 
     assert result.exit_code != 0
+
+
+def test_python_predict_and_save_ctc_match_cli_layout(tmp_path, model_path):
+    """``hoct.predict`` accepts a model path, and ``hoct.save_ctc`` writes 2D CTC masks."""
+    import hoct
+
+    images, labels = _make_2d_movie()
+    solution = hoct.predict(str(model_path), images=images, labels=labels, device="cpu")
+    assert "tracklet_id" in solution.node_attr_keys()
+
+    hoct.save_ctc(solution, tmp_path / "01_RES")
+    masks = sorted((tmp_path / "01_RES").glob("mask*.tif"))
+    assert len(masks) == len(labels)
+    arr = tifffile.imread(masks[0])
+    assert arr.shape == labels.shape[1:]
+    assert arr.dtype == np.uint16
+    assert (tmp_path / "01_RES" / "res_track.txt").exists()
