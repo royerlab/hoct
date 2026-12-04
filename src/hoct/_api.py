@@ -335,9 +335,6 @@ def predict(
     3. Runs model inference to predict link similarities and orphan probabilities.
     4. Solves tracking with ILP optimization.
     """
-    if model is None or isinstance(model, str | os.PathLike):
-        model = load_model(model, device=device)
-
     if solver_config is None:
         solver_config = ILPSolverConfig.default()
 
@@ -363,6 +360,18 @@ def predict(
             LOG.warning("`graph` and `images` are not `None`, `images` are ignored")
 
     LOG.info(f"Created graph with {graph.num_nodes()} nodes and {graph.num_edges()} edges")
+
+    if graph.num_edges() == 0:
+        LOG.warning("Candidate graph has no edges; returning detections without links")
+        if not return_solution:
+            return None
+        if graph.num_nodes() > 0:  # tracksdata rejects empty graphs
+            graph.assign_tracklet_ids()
+        return graph
+
+    # Loaded after graph creation so inputs without candidate links never need the model.
+    if model is None or isinstance(model, str | os.PathLike):
+        model = load_model(model, device=device)
 
     dataset = _create_dataset(graph, tiling_scheme, window_size, test_time_augs, scale)
 

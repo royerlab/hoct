@@ -6,8 +6,10 @@ Tests focus on important behavioral aspects of graph creation API.
 import numpy as np
 import polars as pl
 import pytest
+import tracksdata as td
 
 import hoct._api as api
+from hoct import predict, solution_to_tracking_result
 from hoct.features.constants import REGIONPROPS
 from hoct.features.graph import create_graph
 from hoct.tracking import ILPSolverConfig
@@ -120,6 +122,99 @@ class TestCreateGraphFromLabels:
         assert attrs["scaled_y"].to_list() == pytest.approx([3.0 * value for value in attrs["y"].to_list()])
         assert attrs["scaled_x"].to_list() == pytest.approx([4.0 * value for value in attrs["x"].to_list()])
 
+    def test_preserves_sparse_and_reused_label_ids(self):
+        labels = np.zeros((2, 16, 16), dtype=np.uint32)
+        labels[0, 1:4, 1:4] = 7
+        labels[0, 8:11, 8:11] = 42
+        labels[1, 2:5, 2:5] = 7
+
+        graph = create_graph(labels, distance_threshold=30.0, n_neighbors=5, delta_t=1)
+        identities = graph.node_attrs(attr_keys=["t", "label_id"]).select("t", "label_id").rows()
+
+        assert sorted(identities) == [(0, 7), (0, 42), (1, 7)]
+        assert "label_id" not in REGIONPROPS
+
+    def test_scale_controls_candidate_geometry_without_changing_raw_coordinates(self):
+        labels = np.zeros((2, 12, 12), dtype=np.uint16)
+        labels[0, 1:3, 1:3] = 7
+        labels[1, 1:3, 5:7] = 42
+
+        unscaled = create_graph(labels, distance_threshold=5.0, n_neighbors=3, delta_t=1)
+        scaled = create_graph(labels, distance_threshold=5.0, n_neighbors=3, delta_t=1, scale=(1.0, 1.0, 2.0))
+
+        assert unscaled.num_edges() == 1
+        assert scaled.num_edges() == 0
+        assert (
+            unscaled.node_attrs(attr_keys=["z", "y", "x"])
+            .select("z", "y", "x")
+            .equals(scaled.node_attrs(attr_keys=["z", "y", "x"]).select("z", "y", "x"))
+        )
+        scaled_positions = scaled.node_attrs(attr_keys=["x", "scaled_x"])
+        np.testing.assert_allclose(scaled_positions["scaled_x"], scaled_positions["x"] * 2.0)
+        assert scaled.metadata["scale"] == (1.0, 1.0, 1.0, 2.0)
+
+    @pytest.mark.parametrize(
+        ("shape", "scale", "expected"),
+        [
+            ((2, 8, 8), (1.0, 1.0, 1.0, 1.0), "3D labels"),
+            ((2, 3, 8, 8), (1.0, 1.0, 1.0), "4D labels"),
+        ],
+    )
+    def test_scale_length_is_validated_for_original_dimensions(self, shape, scale, expected):
+        labels = np.zeros(shape, dtype=np.uint16)
+
+        with pytest.raises(ValueError, match=expected):
+            create_graph(labels, distance_threshold=5.0, n_neighbors=3, delta_t=1, scale=scale)
+
+    def test_out_graph_is_updated_in_place_with_interop_schema(self):
+        labels = np.zeros((2, 8, 8), dtype=np.uint16)
+        labels[0, 1:3, 1:3] = 7
+        labels[1, 2:4, 2:4] = 42
+        out_graph = td.graph.InMemoryGraph()
+
+        result = create_graph(
+            labels,
+            out_graph=out_graph,
+            distance_threshold=5.0,
+            n_neighbors=3,
+            delta_t=1,
+        )
+
+        assert result is out_graph
+        assert {"label_id", "scaled_z", "scaled_y", "scaled_x"} <= set(result.node_attr_keys())
+
+    @pytest.mark.parametrize("shape", [(2, 8, 8), (2, 3, 8, 8)])
+    def test_empty_graph_has_interop_and_scaled_coordinate_schema(self, shape):
+        labels = np.zeros(shape, dtype=np.uint16)
+
+        graph = create_graph(labels, distance_threshold=5.0, n_neighbors=3, delta_t=1)
+
+        assert graph.num_nodes() == 0
+        assert graph.num_edges() == 0
+        assert {"label_id", "scaled_z", "scaled_y", "scaled_x"} <= set(graph.node_attr_keys())
+
+    def test_predict_returns_an_exact_empty_result_without_running_the_model(self):
+        labels = np.zeros((2, 8, 8), dtype=np.uint16)
+
+        graph = predict(None, labels=labels, distance_threshold=5.0, n_neighbors=3, max_delta_t=1)
+        result = solution_to_tracking_result(graph)
+
+        assert result.detections.shape == (0, 2)
+        assert result.links.shape == (0, 4)
+        assert result.similarities.shape == (0,)
+
+    def test_predict_returns_isolated_detections_when_no_candidate_link_exists(self):
+        labels = np.zeros((2, 16, 16), dtype=np.uint16)
+        labels[0, 1:3, 1:3] = 7
+        labels[1, 12:14, 12:14] = 42
+
+        graph = predict(None, labels=labels, distance_threshold=1.0, n_neighbors=3, max_delta_t=1)
+        result = solution_to_tracking_result(graph)
+
+        np.testing.assert_array_equal(result.detections, [[0, 7], [1, 42]])
+        assert result.links.shape == (0, 4)
+        assert result.similarities.shape == (0,)
+
 
 class TestCreateDataset:
     """Tests for dataset-level data transforms."""
@@ -211,9 +306,12 @@ def test_predict_loads_model_from_name(monkeypatch):
         calls.append((model, device))
         raise RuntimeError("stop")
 
+    labels = np.zeros((2, 8, 8), dtype=np.int32)
+    labels[:, 2:4, 2:4] = 1  # one linkable object, so prediction needs the model
+
     monkeypatch.setattr(api, "load_model", fake_load_model)
     with pytest.raises(RuntimeError, match="stop"):
-        api.predict("ctc_v0", labels=np.zeros((2, 8, 8), dtype=np.int32), device="cpu")
+        api.predict("ctc_v0", labels=labels, device="cpu")
     with pytest.raises(RuntimeError, match="stop"):
-        api.predict(labels=np.zeros((2, 8, 8), dtype=np.int32))
+        api.predict(labels=labels)
     assert calls == [("ctc_v0", "cpu"), (None, "auto")]
