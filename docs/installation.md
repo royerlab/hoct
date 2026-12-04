@@ -36,9 +36,10 @@ The demo script lives in the repository; use a checkout to run it. See the
 
 ## Tracking solver
 
-HOCT uses tracksdata's ILP solver. It tries Gurobi first and falls back to
-SCIP. Gurobi is installed as a dependency but needs a licence, which is free
-for academic use. Without one, each run logs
+HOCT uses tracksdata's ILP solver, which uses the open-source SCIP backend.
+Gurobi is usually faster on large problems; install it with
+`pip install "hoct[gurobi]"`. It needs a licence, which is free for academic
+use. When Gurobi is installed, it is tried first; without a licence, each run logs
 `Solver failed with Gurobi, trying Scip ... Gurobi license is not available`
 and solves with SCIP. The result is valid; Gurobi is usually faster on large
 problems.
