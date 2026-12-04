@@ -305,7 +305,7 @@ def track(
         300.0, "--max-distance", help="Maximum spatial distance for candidate edges"
     ),
     n_neighbors: int = typer.Option(5, "--neighbors", help="Maximum number of neighbors per node"),
-    max_delta_t: int = typer.Option(3, "--max-dt", help="Maximum temporal gap for candidate edges"),
+    max_delta_t: int = typer.Option(1, "--max-dt", help="Maximum temporal gap for candidate edges"),
     scale: list[float] | None = typer.Option(
         None,
         "--scale",

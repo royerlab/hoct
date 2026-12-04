@@ -67,7 +67,7 @@ def create_graph_from_points(
     points: pl.DataFrame,
     distance_threshold: float = 200.0,
     n_neighbors: int = 5,
-    max_delta_t: int = 3,
+    max_delta_t: int = 1,
     scale: tuple[float, ...] | None = None,
     shape: tuple[int, ...] | None = None,
 ) -> td.graph.InMemoryGraph:
@@ -233,7 +233,7 @@ def predict(
     solver_config: ILPSolverConfig | None = None,
     distance_threshold: float = 300.0,
     n_neighbors: int = 5,
-    max_delta_t: int = 3,
+    max_delta_t: int = 1,
     scale: tuple[float, ...] | None = None,
     window_size: int = 5,
     tiling_scheme: TilingScheme | None = None,
