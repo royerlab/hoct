@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     import tracksdata as td
 
 _TIFF_SUFFIXES = {".tif", ".tiff"}
+# Text sidecars that sit next to frames, e.g. the CTC ``man_track.txt`` / ``res_track.txt``.
+_SIDECAR_SUFFIXES = {".txt", ".csv", ".json", ".md", ".log", ".yaml", ".yml"}
 _ZARR_MARKERS = ("zarr.json", ".zarray", ".zgroup")
 # Channel ("c") and RGB-sample ("s") axes are reduced to their first index.
 _CHANNEL_AXES = ("c", "s")
@@ -174,8 +176,8 @@ def _load_with_bioio(path: Path) -> np.ndarray:
 
 
 def _is_image_file(path: Path) -> bool:
-    """Skip dotfiles and directories when listing a frame folder."""
-    return path.is_file() and not path.name.startswith(".")
+    """Skip dotfiles, text sidecars, and directories when listing a frame folder."""
+    return path.is_file() and not path.name.startswith(".") and path.suffix.lower() not in _SIDECAR_SUFFIXES
 
 
 def _read_file(path: Path) -> ArrayLike:
@@ -214,7 +216,9 @@ def load_array(path: str | Path) -> ArrayLike:
       ``(T, Y, X)`` for 2D+t or ``(T, Z, Y, X)`` for 3D+t. Length-1 axes (e.g. a
       singleton channel or Z) are collapsed.
     * **Folder**: each file is one timepoint, sorted alphabetically and stacked
-      along a new T axis. Returns the same shapes as above.
+      along a new T axis. Returns the same shapes as above. Dotfiles and text
+      sidecars (``.txt``, ``.csv``, ``.json``, ...) are ignored, so CTC
+      ``*_GT/TRA`` and ``*_RES`` folders load directly.
 
     Zarr stores and folders of TIFFs are returned as lazy ``dask`` arrays; other
     inputs are returned as eager numpy arrays.

@@ -239,6 +239,23 @@ def test_folder_skips_dotfiles(tmp_path):
     assert result.shape == (1, 4, 4)
 
 
+@pytest.mark.parametrize("sidecar", ["man_track.txt", "res_track.txt", "metadata.json", "notes.csv"])
+def test_folder_skips_non_image_sidecar_files(tmp_path, sidecar):
+    """CTC label folders (``*_GT/TRA``, ``*_RES``) hold a track file next to the masks."""
+    folder = tmp_path / "01_GT" / "TRA"
+    folder.mkdir(parents=True)
+    frames = [np.full((4, 4), t + 1, dtype=np.uint16) for t in range(3)]
+    for t, frame in enumerate(frames):
+        _write_imagej_tiff(folder / f"man_track{t:03d}.tif", frame, "YX")
+    (folder / sidecar).write_text("1 0 2 0\n")
+
+    result = load_array(folder)
+
+    assert isinstance(result, da.Array), "sidecar files must not force the eager fallback"
+    assert result.shape == (3, 4, 4)
+    np.testing.assert_array_equal(result, np.stack(frames))
+
+
 def test_empty_folder_raises(tmp_path):
     folder = tmp_path / "empty"
     folder.mkdir()
